@@ -21,8 +21,86 @@ enum CompanionVoiceState {
     case responding
 }
 
+enum CompanionInferenceMode: String, CaseIterable, Identifiable {
+    case local
+    case claude
+
+    var id: String { rawValue }
+
+    var shortLabel: String {
+        switch self {
+        case .local:
+            return "Local"
+        case .claude:
+            return "Claude"
+        }
+    }
+}
+
+enum CompanionLocalBackend: String, CaseIterable, Identifiable {
+    case mlx
+    case lmStudio
+
+    var id: String { rawValue }
+
+    var shortLabel: String {
+        switch self {
+        case .mlx:
+            return "MLX"
+        case .lmStudio:
+            return "LM Studio"
+        }
+    }
+
+    var displayName: String {
+        switch self {
+        case .mlx:
+            return LocalMLXVLMClient.fixedModelDisplayName
+        case .lmStudio:
+            return "LM Studio"
+        }
+    }
+}
+
+enum LMStudioConnectionStatus: Equatable {
+    case idle
+    case checking
+    case connected(modelDisplayName: String)
+    case invalidServerURL
+    case serverUnavailable(message: String)
+    case noModelLoaded
+    case error(message: String)
+}
+
+enum CompanionClaudeModelOption: String, CaseIterable, Identifiable {
+    case sonnet46 = "claude-sonnet-4-6"
+    case opus46 = "claude-opus-4-6"
+
+    var id: String { rawValue }
+
+    var shortLabel: String {
+        switch self {
+        case .sonnet46:
+            return "Sonnet"
+        case .opus46:
+            return "Opus"
+        }
+    }
+
+    var displayName: String {
+        switch self {
+        case .sonnet46:
+            return "Claude Sonnet 4.6"
+        case .opus46:
+            return "Claude Opus 4.6"
+        }
+    }
+}
+
 @MainActor
 final class CompanionManager: ObservableObject {
+    private static let workerBaseURL = "https://your-worker-name.your-subdomain.workers.dev"
+
     @Published private(set) var voiceState: CompanionVoiceState = .idle
     @Published private(set) var lastTranscript: String?
     @Published private(set) var currentAudioPowerLevel: CGFloat = 0
@@ -32,7 +110,7 @@ final class CompanionManager: ObservableObject {
     @Published private(set) var hasScreenContentPermission = false
 
     /// Screen location (global AppKit coords) of a detected UI element the
-    /// buddy should fly to and point at. Parsed from Claude's response;
+    /// buddy should fly to and point at. Parsed from the assistant response;
     /// observed by BlueCursorView to trigger the flight animation.
     @Published var detectedElementScreenLocation: CGPoint?
     /// The display frame (global AppKit coords) of the screen the detected
@@ -68,20 +146,23 @@ final class CompanionManager: ObservableObject {
     // Response text is now displayed inline on the cursor overlay via
     // streamingResponseText, so no separate response overlay manager is needed.
 
-    /// Base URL for the Cloudflare Worker proxy. All API requests route
-    /// through this so keys never ship in the app binary.
-    private static let workerBaseURL = "https://your-worker-name.your-subdomain.workers.dev"
+    private let localMLXCompanionChatClient: LocalMLXVLMClient
+    private let localLMStudioChatClient: LMStudioLocalChatClient
 
     private lazy var claudeAPI: ClaudeAPI = {
-        return ClaudeAPI(proxyURL: "\(Self.workerBaseURL)/chat", model: selectedModel)
+        ClaudeAPI(proxyURL: "\(Self.workerBaseURL)/chat", model: selectedClaudeModel.id)
     }()
 
     private lazy var elevenLabsTTSClient: ElevenLabsTTSClient = {
-        return ElevenLabsTTSClient(proxyURL: "\(Self.workerBaseURL)/tts")
+        ElevenLabsTTSClient(proxyURL: "\(Self.workerBaseURL)/tts")
     }()
 
-    /// Conversation history so Claude remembers prior exchanges within a session.
-    /// Each entry is the user's transcript and Claude's response.
+    private lazy var localSpeechSynthesizerClient: LocalSpeechSynthesizerClient = {
+        LocalSpeechSynthesizerClient()
+    }()
+
+    /// Conversation history so the selected model remembers prior exchanges within a session.
+    /// Each entry is the user's transcript and the assistant's response.
     private var conversationHistory: [(userTranscript: String, assistantResponse: String)] = []
 
     /// The currently running AI response task, if any. Cancelled when the user
@@ -93,6 +174,7 @@ final class CompanionManager: ObservableObject {
     private var audioPowerCancellable: AnyCancellable?
     private var accessibilityCheckTimer: Timer?
     private var pendingKeyboardShortcutStartTask: Task<Void, Never>?
+    private var modelPreparationTask: Task<Void, Never>?
     /// Scheduled hide for transient cursor mode — cancelled if the user
     /// speaks again before the delay elapses.
     private var transientHideTask: Task<Void, Never>?
@@ -107,13 +189,342 @@ final class CompanionManager: ObservableObject {
     /// Used by the panel to show accurate status text ("Active" vs "Ready").
     @Published private(set) var isOverlayVisible: Bool = false
 
-    /// The Claude model used for voice responses. Persisted to UserDefaults.
-    @Published var selectedModel: String = UserDefaults.standard.string(forKey: "selectedClaudeModel") ?? "claude-sonnet-4-6"
+    /// Local and cloud response mode state used by the panel and response pipeline.
+    @Published private(set) var modelDownloadProgress: Progress?
+    @Published private(set) var modelPreparationErrorMessage: String?
+    @Published private(set) var isPreparingSelectedModel = false
+    @Published private(set) var selectedInferenceMode: CompanionInferenceMode
+    @Published private(set) var selectedLocalBackend: CompanionLocalBackend
+    @Published private(set) var selectedClaudeModel: CompanionClaudeModelOption
+    @Published private(set) var lmStudioConnectionStatus: LMStudioConnectionStatus = .idle
+    @Published var lmStudioServerURLDraft: String
 
-    func setSelectedModel(_ model: String) {
-        selectedModel = model
-        UserDefaults.standard.set(model, forKey: "selectedClaudeModel")
-        claudeAPI.model = model
+    var localModelDisplayName: String {
+        switch selectedLocalBackend {
+        case .mlx:
+            return LocalMLXVLMClient.fixedModelDisplayName
+        case .lmStudio:
+            if case .connected(let modelDisplayName) = lmStudioConnectionStatus {
+                return modelDisplayName
+            }
+            return selectedLocalBackend.displayName
+        }
+    }
+
+    var claudeModelDisplayName: String {
+        selectedClaudeModel.displayName
+    }
+
+    var isUsingLocalInference: Bool {
+        selectedInferenceMode == .local
+    }
+
+    var isUsingLMStudioLocalBackend: Bool {
+        selectedLocalBackend == .lmStudio
+    }
+
+    var availableLocalBackendOptions: [CompanionLocalBackend] {
+        CompanionLocalBackend.allCases
+    }
+
+    var localModeDescriptionText: String {
+        switch selectedLocalBackend {
+        case .mlx:
+            return "Runs fully on-device with MLX."
+        case .lmStudio:
+            return "Uses the currently loaded LM Studio model on this Mac."
+        }
+    }
+
+    var localModelStatusTitle: String {
+        switch selectedLocalBackend {
+        case .mlx:
+            if modelPreparationErrorMessage != nil {
+                return "Local model error"
+            }
+            if modelDownloadProgress != nil {
+                return "Downloading local model"
+            }
+            if isPreparingSelectedModel {
+                return "Loading local model"
+            }
+            return "Local model ready"
+        case .lmStudio:
+            switch lmStudioConnectionStatus {
+            case .idle:
+                return "LM Studio ready"
+            case .checking:
+                return "Checking LM Studio server"
+            case .connected:
+                return "LM Studio connected"
+            case .invalidServerURL:
+                return "Invalid server URL"
+            case .serverUnavailable:
+                return "LM Studio unavailable"
+            case .noModelLoaded:
+                return "No model loaded"
+            case .error:
+                return "LM Studio error"
+            }
+        }
+    }
+
+    var localModelStatusDetail: String {
+        switch selectedLocalBackend {
+        case .mlx:
+            if let modelPreparationErrorMessage {
+                return modelPreparationErrorMessage
+            }
+            if let modelDownloadProgress {
+                return modelDownloadProgress.localizedDescription
+            }
+            if isPreparingSelectedModel {
+                return "Finishing setup so Clicky can answer on-device."
+            }
+            return "Runs fully on-device with MLX."
+        case .lmStudio:
+            switch lmStudioConnectionStatus {
+            case .idle:
+                return "Enter an LM Studio server URL to connect."
+            case .checking:
+                return "Checking the local server and looking for a loaded model."
+            case .connected(let modelDisplayName):
+                return "Connected to \(modelDisplayName) at \(trimmedLMStudioServerURL)."
+            case .invalidServerURL:
+                return "Enter a valid server URL, for example http://localhost:1234."
+            case .serverUnavailable(let message):
+                return message
+            case .noModelLoaded:
+                return "LM Studio is reachable, but no model is currently loaded. Load any model in LM Studio first."
+            case .error(let message):
+                return message
+            }
+        }
+    }
+
+    var localRetryButtonTitle: String {
+        switch selectedLocalBackend {
+        case .mlx:
+            return "Retry Local Model"
+        case .lmStudio:
+            return "Reconnect LM Studio"
+        }
+    }
+
+    var trimmedLMStudioServerURL: String {
+        let trimmedServerURL = lmStudioServerURLDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmedServerURL.isEmpty ? LMStudioLocalChatClient.defaultServerBaseURLString : trimmedServerURL
+    }
+
+    var availableClaudeModelOptions: [CompanionClaudeModelOption] {
+        CompanionClaudeModelOption.allCases
+    }
+
+    private var activeLocalCompanionChatClient: CompanionChatClient {
+        switch selectedLocalBackend {
+        case .mlx:
+            return localMLXCompanionChatClient
+        case .lmStudio:
+            return localLMStudioChatClient
+        }
+    }
+
+    private func offloadInactiveLocalBackendResources() {
+        switch selectedLocalBackend {
+        case .mlx:
+            localLMStudioChatClient.offloadResources()
+        case .lmStudio:
+            localMLXCompanionChatClient.offloadResources()
+        }
+    }
+
+    init(
+        localMLXCompanionChatClient: LocalMLXVLMClient? = nil,
+        localLMStudioChatClient: LMStudioLocalChatClient? = nil
+    ) {
+        let persistedClaudeModel = UserDefaults.standard.string(forKey: "selectedClaudeModel")
+        let resolvedClaudeModel = CompanionClaudeModelOption(rawValue: persistedClaudeModel ?? "") ?? .sonnet46
+        self.selectedClaudeModel = resolvedClaudeModel
+
+        let persistedMode = UserDefaults.standard.string(forKey: "selectedCompanionInferenceMode")
+        let resolvedMode = CompanionInferenceMode(rawValue: persistedMode ?? "") ?? .local
+        self.selectedInferenceMode = resolvedMode
+
+        let persistedLocalBackend = UserDefaults.standard.string(forKey: "selectedCompanionLocalBackend")
+        let resolvedLocalBackend = CompanionLocalBackend(rawValue: persistedLocalBackend ?? "") ?? .mlx
+        self.selectedLocalBackend = resolvedLocalBackend
+
+        let persistedLMStudioServerURL = UserDefaults.standard.string(forKey: "lmStudioServerURL")
+        let resolvedLMStudioServerURL = persistedLMStudioServerURL?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let defaultedLMStudioServerURL = (resolvedLMStudioServerURL?.isEmpty == false
+            ? resolvedLMStudioServerURL
+            : LMStudioLocalChatClient.defaultServerBaseURLString) ?? LMStudioLocalChatClient.defaultServerBaseURLString
+        self.lmStudioServerURLDraft = defaultedLMStudioServerURL
+
+        let resolvedLocalMLXCompanionChatClient = localMLXCompanionChatClient
+            ?? LocalMLXVLMClient()
+        self.localMLXCompanionChatClient = resolvedLocalMLXCompanionChatClient
+
+        let resolvedLocalLMStudioChatClient = localLMStudioChatClient
+            ?? LMStudioLocalChatClient()
+        resolvedLocalLMStudioChatClient.updateServerBaseURLString(defaultedLMStudioServerURL)
+        self.localLMStudioChatClient = resolvedLocalLMStudioChatClient
+    }
+
+    func setClaudeModel(_ modelOption: CompanionClaudeModelOption) {
+        guard selectedClaudeModel != modelOption else { return }
+
+        selectedClaudeModel = modelOption
+        UserDefaults.standard.set(modelOption.id, forKey: "selectedClaudeModel")
+        claudeAPI.model = modelOption.id
+
+        guard selectedInferenceMode == .claude else { return }
+        resetActiveResponseUIState()
+    }
+
+    func setLocalBackend(_ localBackend: CompanionLocalBackend) {
+        guard selectedLocalBackend != localBackend else { return }
+
+        selectedLocalBackend = localBackend
+        UserDefaults.standard.set(localBackend.rawValue, forKey: "selectedCompanionLocalBackend")
+
+        resetActiveResponseUIState()
+
+        if selectedInferenceMode == .local {
+            prepareSelectedModelInBackground(forceReloadUIState: true)
+        }
+    }
+
+    func commitLMStudioServerURLDraft() {
+        let sanitizedServerURL = trimmedLMStudioServerURL
+        lmStudioServerURLDraft = sanitizedServerURL
+        UserDefaults.standard.set(sanitizedServerURL, forKey: "lmStudioServerURL")
+        localLMStudioChatClient.updateServerBaseURLString(sanitizedServerURL)
+
+        guard selectedInferenceMode == .local, selectedLocalBackend == .lmStudio else { return }
+        prepareSelectedModelInBackground(forceReloadUIState: true)
+    }
+
+    func setInferenceMode(_ inferenceMode: CompanionInferenceMode) {
+        guard selectedInferenceMode != inferenceMode else { return }
+
+        selectedInferenceMode = inferenceMode
+        UserDefaults.standard.set(inferenceMode.rawValue, forKey: "selectedCompanionInferenceMode")
+
+        resetActiveResponseUIState()
+
+        if inferenceMode == .claude {
+            claudeAPI.model = selectedClaudeModel.id
+            modelPreparationTask?.cancel()
+            isPreparingSelectedModel = false
+            modelDownloadProgress = nil
+            modelPreparationErrorMessage = nil
+            lmStudioConnectionStatus = .idle
+            localMLXCompanionChatClient.offloadResources()
+            localLMStudioChatClient.offloadResources()
+            return
+        }
+
+        modelPreparationErrorMessage = nil
+        prepareSelectedModelInBackground(forceReloadUIState: true)
+    }
+
+    private func resetActiveResponseUIState() {
+        currentResponseTask?.cancel()
+        currentResponseTask = nil
+        elevenLabsTTSClient.stopPlayback()
+        localSpeechSynthesizerClient.stopPlayback()
+        clearDetectedElementLocation()
+        voiceState = .idle
+        modelDownloadProgress = nil
+        modelPreparationErrorMessage = nil
+    }
+
+    func retrySelectedModelPreparation() {
+        guard selectedInferenceMode == .local else { return }
+        modelPreparationErrorMessage = nil
+        prepareSelectedModelInBackground(forceReloadUIState: true)
+    }
+
+    private func prepareSelectedModelInBackground(forceReloadUIState: Bool = false) {
+        guard selectedInferenceMode == .local else { return }
+        modelPreparationTask?.cancel()
+
+        let localBackendToPrepare = selectedLocalBackend
+        let localCompanionChatClientToPrepare = activeLocalCompanionChatClient
+        offloadInactiveLocalBackendResources()
+
+        if forceReloadUIState {
+            modelDownloadProgress = nil
+        }
+
+        modelPreparationTask = Task { [weak self] in
+            guard let self else { return }
+
+            await MainActor.run {
+                self.isPreparingSelectedModel = true
+                if localBackendToPrepare == .lmStudio {
+                    self.lmStudioConnectionStatus = .checking
+                }
+            }
+
+            do {
+                try await localCompanionChatClientToPrepare.prepareSelectedModel { progress in
+                    self.modelDownloadProgress = progress
+                }
+
+                await MainActor.run {
+                    guard self.selectedInferenceMode == .local,
+                          self.selectedLocalBackend == localBackendToPrepare else {
+                        return
+                    }
+                    self.isPreparingSelectedModel = false
+                    self.modelPreparationErrorMessage = nil
+                    self.modelDownloadProgress = nil
+                    if localBackendToPrepare == .lmStudio {
+                        let connectedModelDisplayName = self.localLMStudioChatClient.connectedModelDisplayName ?? "Loaded model"
+                        self.lmStudioConnectionStatus = .connected(modelDisplayName: connectedModelDisplayName)
+                    }
+                }
+            } catch is CancellationError {
+                await MainActor.run {
+                    self.isPreparingSelectedModel = false
+                }
+            } catch {
+                await MainActor.run {
+                    guard self.selectedInferenceMode == .local,
+                          self.selectedLocalBackend == localBackendToPrepare else {
+                        return
+                    }
+                    self.isPreparingSelectedModel = false
+                    self.modelPreparationErrorMessage = error.localizedDescription
+                    self.modelDownloadProgress = nil
+                    if localBackendToPrepare == .lmStudio {
+                        self.lmStudioConnectionStatus = self.lmStudioConnectionStatus(for: error)
+                    }
+                }
+            }
+        }
+    }
+
+    private func lmStudioConnectionStatus(for error: Error) -> LMStudioConnectionStatus {
+        guard let lmStudioError = error as? LMStudioLocalChatClientError else {
+            return .error(message: error.localizedDescription)
+        }
+
+        switch lmStudioError {
+        case .invalidServerURL:
+            return .invalidServerURL
+        case .serverUnavailable(let message):
+            return .serverUnavailable(message: message)
+        case .noModelLoaded:
+            return .noModelLoaded
+        case .invalidModelsResponse:
+            return .error(message: "LM Studio responded, but Clicky could not read the model list.")
+        case .apiError(let message):
+            return .error(message: message)
+        }
     }
 
     /// User preference for whether the Clicky cursor should be shown.
@@ -179,9 +590,13 @@ final class CompanionManager: ObservableObject {
         bindVoiceStateObservation()
         bindAudioPowerLevel()
         bindShortcutTransitions()
-        // Eagerly touch the Claude API so its TLS warmup handshake completes
-        // well before the onboarding demo fires at ~40s into the video.
-        _ = claudeAPI
+        if selectedInferenceMode == .local {
+            prepareSelectedModelInBackground()
+        } else {
+            localMLXCompanionChatClient.offloadResources()
+            localLMStudioChatClient.offloadResources()
+            _ = claudeAPI
+        }
 
         // If the user already completed onboarding AND all permissions are
         // still granted, show the cursor overlay immediately. If permissions
@@ -292,6 +707,9 @@ final class CompanionManager: ObservableObject {
         buddyDictationManager.cancelCurrentDictation()
         overlayWindowManager.hideOverlay()
         transientHideTask?.cancel()
+        modelPreparationTask?.cancel()
+        localMLXCompanionChatClient.offloadResources()
+        localLMStudioChatClient.offloadResources()
 
         currentResponseTask?.cancel()
         currentResponseTask = nil
@@ -494,6 +912,7 @@ final class CompanionManager: ObservableObject {
             // Cancel any in-progress response and TTS from a previous utterance
             currentResponseTask?.cancel()
             elevenLabsTTSClient.stopPlayback()
+            localSpeechSynthesizerClient.stopPlayback()
             clearDetectedElementLocation()
 
             // Dismiss the onboarding prompt if it's showing
@@ -521,7 +940,7 @@ final class CompanionManager: ObservableObject {
                         self?.lastTranscript = finalTranscript
                         print("🗣️ Companion received transcript: \(finalTranscript)")
                         ClickyAnalytics.trackUserMessageSent(transcript: finalTranscript)
-                        self?.sendTranscriptToClaudeWithScreenshot(transcript: finalTranscript)
+                        self?.sendTranscriptWithScreenshot(transcript: finalTranscript)
                     }
                 )
             }
@@ -578,18 +997,26 @@ final class CompanionManager: ObservableObject {
 
     // MARK: - AI Response Pipeline
 
-    /// Captures a screenshot, sends it along with the transcript to Claude,
-    /// and plays the response aloud via ElevenLabs TTS. The cursor stays in
+    /// Captures a screenshot, sends it along with the transcript to the selected model,
+    /// and plays the response aloud via local or remote TTS. The cursor stays in
     /// the spinner/processing state until TTS audio begins playing.
-    /// Claude's response may include a [POINT:x,y:label] tag which triggers
+    /// The model response may include a [POINT:x,y:label] tag which triggers
     /// the buddy to fly to that element on screen.
-    private func sendTranscriptToClaudeWithScreenshot(transcript: String) {
+    private func sendTranscriptWithScreenshot(transcript: String) {
         currentResponseTask?.cancel()
         elevenLabsTTSClient.stopPlayback()
+        localSpeechSynthesizerClient.stopPlayback()
 
         currentResponseTask = Task {
             // Stay in processing (spinner) state — no streaming text displayed
             voiceState = .processing
+            let responseMode = self.selectedInferenceMode
+            let localBackendForResponse = self.selectedLocalBackend
+            let localCompanionChatClientForResponse = self.activeLocalCompanionChatClient
+
+            if responseMode == .local {
+                modelPreparationErrorMessage = nil
+            }
 
             do {
                 // Capture all connected screens so the AI has full context
@@ -598,35 +1025,53 @@ final class CompanionManager: ObservableObject {
                 guard !Task.isCancelled else { return }
 
                 // Build image labels with the actual screenshot pixel dimensions
-                // so Claude's coordinate space matches the image it sees. We
+                // so the selected model's coordinate space matches the image it sees. We
                 // scale from screenshot pixels to display points ourselves.
                 let labeledImages = screenCaptures.map { capture in
                     let dimensionInfo = " (image dimensions: \(capture.screenshotWidthInPixels)x\(capture.screenshotHeightInPixels) pixels)"
                     return (data: capture.imageData, label: capture.label + dimensionInfo)
                 }
 
-                // Pass conversation history so Claude remembers prior exchanges
+                // Pass conversation history so the selected model remembers prior exchanges
                 let historyForAPI = conversationHistory.map { entry in
                     (userPlaceholder: entry.userTranscript, assistantResponse: entry.assistantResponse)
                 }
 
-                let (fullResponseText, _) = try await claudeAPI.analyzeImageStreaming(
-                    images: labeledImages,
-                    systemPrompt: Self.companionVoiceResponseSystemPrompt,
-                    conversationHistory: historyForAPI,
-                    userPrompt: transcript,
-                    onTextChunk: { _ in
-                        // No streaming text display — spinner stays until TTS plays
-                    }
-                )
+                let fullResponseText: String
+                if responseMode == .local {
+                    let (localResponseText, _) = try await localCompanionChatClientForResponse.analyzeImageStreaming(
+                        images: labeledImages,
+                        systemPrompt: Self.companionVoiceResponseSystemPrompt,
+                        conversationHistory: historyForAPI,
+                        userPrompt: transcript,
+                        progressHandler: { progress in
+                            self.modelDownloadProgress = progress
+                        },
+                        onTextChunk: { _ in
+                            // No streaming text display — spinner stays until TTS plays
+                        }
+                    )
+                    fullResponseText = localResponseText
+                } else {
+                    let (claudeResponseText, _) = try await claudeAPI.analyzeImageStreaming(
+                        images: labeledImages,
+                        systemPrompt: Self.companionVoiceResponseSystemPrompt,
+                        conversationHistory: historyForAPI,
+                        userPrompt: transcript,
+                        onTextChunk: { _ in
+                            // No streaming text display — spinner stays until TTS plays
+                        }
+                    )
+                    fullResponseText = claudeResponseText
+                }
 
                 guard !Task.isCancelled else { return }
 
-                // Parse the [POINT:...] tag from Claude's response
+                // Parse the [POINT:...] tag from the model response
                 let parseResult = Self.parsePointingCoordinates(from: fullResponseText)
                 let spokenText = parseResult.spokenText
 
-                // Handle element pointing if Claude returned coordinates.
+                // Handle element pointing if the model returned coordinates.
                 // Switch to idle BEFORE setting the location so the triangle
                 // becomes visible and can fly to the target. Without this, the
                 // spinner hides the triangle and the flight animation is invisible.
@@ -635,7 +1080,7 @@ final class CompanionManager: ObservableObject {
                     voiceState = .idle
                 }
 
-                // Pick the screen capture matching Claude's screen number,
+                // Pick the screen capture matching the returned screen number,
                 // falling back to the cursor screen if not specified.
                 let targetScreenCapture: CompanionScreenCapture? = {
                     if let screenNumber = parseResult.screenNumber,
@@ -647,7 +1092,7 @@ final class CompanionManager: ObservableObject {
 
                 if let pointCoordinate = parseResult.coordinate,
                    let targetScreenCapture {
-                    // Claude's coordinates are in the screenshot's pixel space
+                    // The model's coordinates are in the screenshot's pixel space
                     // (top-left origin, e.g. 1280x831). Scale to the display's
                     // point space (e.g. 1512x982), then convert to AppKit global coords.
                     let screenshotWidth = CGFloat(targetScreenCapture.screenshotWidthInPixels)
@@ -701,13 +1146,22 @@ final class CompanionManager: ObservableObject {
                 // until the audio actually starts playing, then switch to responding.
                 if !spokenText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     do {
-                        try await elevenLabsTTSClient.speakText(spokenText)
+                        if responseMode == .local {
+                            try await localSpeechSynthesizerClient.speakText(spokenText)
+                        } else {
+                            try await elevenLabsTTSClient.speakText(spokenText)
+                        }
                         // speakText returns after player.play() — audio is now playing
                         voiceState = .responding
-                    } catch {
+                } catch {
                         ClickyAnalytics.trackTTSError(error: error.localizedDescription)
-                        print("⚠️ ElevenLabs TTS error: \(error)")
-                        speakCreditsErrorFallback()
+                        if responseMode == .local {
+                            print("⚠️ Local speech error: \(error)")
+                            speakResponseErrorFallback()
+                        } else {
+                            print("⚠️ ElevenLabs TTS error: \(error)")
+                            speakCreditsErrorFallback()
+                        }
                     }
                 }
             } catch is CancellationError {
@@ -715,11 +1169,20 @@ final class CompanionManager: ObservableObject {
             } catch {
                 ClickyAnalytics.trackResponseError(error: error.localizedDescription)
                 print("⚠️ Companion response error: \(error)")
-                speakCreditsErrorFallback()
+                if responseMode == .local {
+                    modelPreparationErrorMessage = error.localizedDescription
+                    if localBackendForResponse == .lmStudio {
+                        lmStudioConnectionStatus = lmStudioConnectionStatus(for: error)
+                    }
+                    speakResponseErrorFallback()
+                } else {
+                    speakCreditsErrorFallback()
+                }
             }
 
             if !Task.isCancelled {
                 voiceState = .idle
+                modelDownloadProgress = nil
                 scheduleTransientHideIfNeeded()
             }
         }
@@ -735,7 +1198,7 @@ final class CompanionManager: ObservableObject {
         transientHideTask?.cancel()
         transientHideTask = Task {
             // Wait for TTS audio to finish playing
-            while elevenLabsTTSClient.isPlaying {
+            while elevenLabsTTSClient.isPlaying || localSpeechSynthesizerClient.isPlaying {
                 try? await Task.sleep(nanoseconds: 200_000_000)
                 guard !Task.isCancelled else { return }
             }
@@ -755,6 +1218,15 @@ final class CompanionManager: ObservableObject {
         }
     }
 
+    /// Speaks a hardcoded error message using macOS system TTS when the
+    /// local model fails to load or generate.
+    private func speakResponseErrorFallback() {
+        let utterance = "I hit a local model error. Open Clicky and retry the model download."
+        let synthesizer = NSSpeechSynthesizer()
+        synthesizer.startSpeaking(utterance)
+        voiceState = .responding
+    }
+
     /// Speaks a hardcoded error message using macOS system TTS when API
     /// credits run out. Uses NSSpeechSynthesizer so it works even when
     /// ElevenLabs is down.
@@ -767,11 +1239,11 @@ final class CompanionManager: ObservableObject {
 
     // MARK: - Point Tag Parsing
 
-    /// Result of parsing a [POINT:...] tag from Claude's response.
+    /// Result of parsing a [POINT:...] tag from an assistant response.
     struct PointingParseResult {
         /// The response text with the [POINT:...] tag removed — this is what gets spoken.
         let spokenText: String
-        /// The parsed pixel coordinate, or nil if Claude said "none" or no tag was found.
+        /// The parsed pixel coordinate, or nil if the assistant said "none" or no tag was found.
         let coordinate: CGPoint?
         /// Short label describing the element (e.g. "run button"), or "none".
         let elementLabel: String?
@@ -779,7 +1251,7 @@ final class CompanionManager: ObservableObject {
         let screenNumber: Int?
     }
 
-    /// Parses a [POINT:x,y:label:screenN] or [POINT:none] tag from the end of Claude's response.
+    /// Parses a [POINT:x,y:label:screenN] or [POINT:none] tag from the end of an assistant response.
     /// Returns the spoken text (tag removed) and the optional coordinate + label + screen number.
     static func parsePointingCoordinates(from responseText: String) -> PointingParseResult {
         // Match [POINT:none] or [POINT:123,456:label] or [POINT:123,456:label:screen2]
@@ -961,7 +1433,7 @@ final class CompanionManager: ObservableObject {
     the screenshot images are labeled with their pixel dimensions. use those dimensions as the coordinate space. origin (0,0) is top-left. x increases rightward, y increases downward.
     """
 
-    /// Captures a screenshot and asks Claude to find something interesting to
+    /// Captures a screenshot and asks the selected model to find something interesting to
     /// point at, then triggers the buddy's flight animation. Used during
     /// onboarding to demo the pointing feature while the intro video plays.
     func performOnboardingDemoInteraction() {
@@ -972,7 +1444,7 @@ final class CompanionManager: ObservableObject {
             do {
                 let screenCaptures = try await CompanionScreenCaptureUtility.captureAllScreensAsJPEG()
 
-                // Only send the cursor screen so Claude can't pick something
+                // Only send the cursor screen so the model can't pick something
                 // on a different monitor that we can't point at.
                 guard let cursorScreenCapture = screenCaptures.first(where: { $0.isCursorScreen }) else {
                     print("🎯 Onboarding demo: no cursor screen found")
@@ -981,13 +1453,31 @@ final class CompanionManager: ObservableObject {
 
                 let dimensionInfo = " (image dimensions: \(cursorScreenCapture.screenshotWidthInPixels)x\(cursorScreenCapture.screenshotHeightInPixels) pixels)"
                 let labeledImages = [(data: cursorScreenCapture.imageData, label: cursorScreenCapture.label + dimensionInfo)]
+                let responseMode = self.selectedInferenceMode
+                let localCompanionChatClientForResponse = self.activeLocalCompanionChatClient
 
-                let (fullResponseText, _) = try await claudeAPI.analyzeImageStreaming(
-                    images: labeledImages,
-                    systemPrompt: Self.onboardingDemoSystemPrompt,
-                    userPrompt: "look around my screen and find something interesting to point at",
-                    onTextChunk: { _ in }
-                )
+                let fullResponseText: String
+                if responseMode == .local {
+                    let (localResponseText, _) = try await localCompanionChatClientForResponse.analyzeImageStreaming(
+                        images: labeledImages,
+                        systemPrompt: Self.onboardingDemoSystemPrompt,
+                        conversationHistory: [],
+                        userPrompt: "look around my screen and find something interesting to point at",
+                        progressHandler: { progress in
+                            self.modelDownloadProgress = progress
+                        },
+                        onTextChunk: { _ in }
+                    )
+                    fullResponseText = localResponseText
+                } else {
+                    let (claudeResponseText, _) = try await claudeAPI.analyzeImageStreaming(
+                        images: labeledImages,
+                        systemPrompt: Self.onboardingDemoSystemPrompt,
+                        userPrompt: "look around my screen and find something interesting to point at",
+                        onTextChunk: { _ in }
+                    )
+                    fullResponseText = claudeResponseText
+                }
 
                 let parseResult = Self.parsePointingCoordinates(from: fullResponseText)
 
@@ -1012,7 +1502,7 @@ final class CompanionManager: ObservableObject {
                     y: appKitY + displayFrame.origin.y
                 )
 
-                // Set custom bubble text so the pointing animation uses Claude's
+                // Set custom bubble text so the pointing animation uses the model's
                 // comment instead of a random phrase
                 detectedElementBubbleText = parseResult.spokenText
                 detectedElementScreenLocation = globalLocation
